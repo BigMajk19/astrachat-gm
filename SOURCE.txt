@@ -1,0 +1,9 @@
+astrachat-gm.exe - the Google Messages (SMS and RCS) helper of AstraChat
+
+This program is free software under the GNU Affero General Public License v3.0 (astrachat-gm-LICENSE.txt).
+It is built from libgm of mautrix-gmessages (AGPL-3.0).
+
+Complete source code: https://github.com/BigMajk19/astrachat-gm
+The source of the exact version installed is the tag of the same AstraChat version in that repository.
+
+AstraChat itself is a separate program; it starts this helper and exchanges text messages with it over a pipe.
