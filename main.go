@@ -21,6 +21,12 @@
 //	{"id":"3","cmd":"send","conversation":"...","text":"...","tmpId":"<UUID>","replyTo":"<message id or empty>"}
 //	  -> {"tmpId":"..."}  (the message itself comes back as a "message" event carrying the same "tmpId", possibly
 //	  before this answer: AstraChat names it to know it either way)
+//	{"id":"10","cmd":"sendMedia","conversation":"...","name":"IMG.jpg","mime":"image/jpeg","data":"<base64>","text":"",
+//	  "tmpId":"<UUID>","replyTo":""}   -> {"tmpId":"..."}  (the file goes to Google's storage encrypted, the phone
+//	  sends it on as RCS or MMS; "text" is its caption, in the same message)
+//	{"id":"11","cmd":"download","ref":"<a message's media ref>"}   -> {"data":"<base64>","mime":"..."}  (the full
+//	  picture or film; when the phone has not sent it to Google yet it is asked for, the small preview otherwise)
+//	{"id":"12","cmd":"typing","conversation":"...","typing":true}   (the owner writes in this conversation, RCS only)
 //	{"id":"4","cmd":"markRead","conversation":"...","message":"<newest message id>"}
 //	{"id":"5","cmd":"history","conversation":"...","count":50}   -> {"messages":[...]}  (newest first)
 //	{"id":"6","cmd":"chats","count":100}   -> {"chats":[...]}
@@ -36,6 +42,7 @@
 //	{"event":"defaultSms","default":false}      (Google Messages is not the phone's SMS app, nothing gets through)
 //	{"event":"chat",...}                        (a conversation, see chatJSON)
 //	{"event":"message",...}                     (a message, see messageJSON; the same id again means a new status)
+//	{"event":"typing","conversation":"...","number":"+48...","typing":true}   (someone writes, RCS; false: stopped)
 //
 // Closing stdin disconnects and ends the helper.
 package main
@@ -44,8 +51,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -62,7 +72,14 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/util"
 )
 
-const maxLine = 4 << 20
+// maxMedia: the largest file sent or fetched (AstraChat's own limit for one file).
+const maxMedia = 25 << 20
+
+// maxLine: one request; a file to send comes as base64 (a third larger), everything else is far below this.
+const maxLine = maxMedia/3*4 + 1<<20
+
+// mediaTimeout: a file up or down on a slow network; AstraChat waits five minutes for the answer.
+const mediaTimeout = 4 * time.Minute
 
 type request struct {
 	ID           string            `json:"id"`
@@ -79,6 +96,11 @@ type request struct {
 	DNS          []string          `json:"dns,omitempty"`
 	Reconnect    bool              `json:"reconnect,omitempty"`
 	TmpID        string            `json:"tmpId,omitempty"`
+	Name         string            `json:"name,omitempty"`
+	Mime         string            `json:"mime,omitempty"`
+	Data         string            `json:"data,omitempty"`
+	Ref          string            `json:"ref,omitempty"`
+	Typing       bool              `json:"typing,omitempty"`
 }
 
 // conv: what sending into a conversation needs, kept from its last "chat".
@@ -201,6 +223,12 @@ func (h *helper) handle(req request) {
 		h.reply(req.ID, nil)
 	case "send":
 		h.send(req)
+	case "sendMedia":
+		h.sendMedia(req)
+	case "download":
+		h.download(req)
+	case "typing":
+		h.typing(req)
 	case "markRead":
 		c := h.current()
 		if c == nil {
@@ -439,6 +467,14 @@ func (h *helper) onEvent(raw any) {
 		h.settings(evt)
 	case *gmproto.Conversation:
 		h.chat(evt)
+	case *gmproto.TypingData:
+		if evt.GetConversationID() != "" {
+			h.event("typing", map[string]any{
+				"conversation": evt.GetConversationID(),
+				"number":       evt.GetUser().GetNumber(),
+				"typing":       evt.GetType() == gmproto.TypingTypes_STARTED_TYPING,
+			})
+		}
 	case *libgm.WrappedMessage:
 		if m := h.messageJSON(evt.Message); m != nil {
 			m["old"] = evt.IsOld
@@ -521,6 +557,7 @@ func (h *helper) messageJSON(m *gmproto.Message) map[string]any {
 	}
 	var text strings.Builder
 	media := false
+	var files []map[string]any
 	for _, info := range m.GetMessageInfo() {
 		if mc := info.GetMessageContent(); mc != nil && mc.GetContent() != "" {
 			if text.Len() > 0 {
@@ -528,8 +565,11 @@ func (h *helper) messageJSON(m *gmproto.Message) map[string]any {
 			}
 			text.WriteString(mc.GetContent())
 		}
-		if info.GetMediaContent() != nil {
+		if mc := info.GetMediaContent(); mc != nil {
 			media = true
+			if f := mediaJSON(m.GetMessageID(), info.GetActionMessageID(), mc); f != nil {
+				files = append(files, f)
+			}
 		}
 	}
 	kind := "text"
@@ -561,7 +601,92 @@ func (h *helper) messageJSON(m *gmproto.Message) map[string]any {
 	if r := m.GetReplyMessage().GetMessageID(); r != "" {
 		out["replyTo"] = r
 	}
+	if len(files) > 0 {
+		out["media"] = files
+	}
 	return out
+}
+
+// mediaRef: what fetching one picture, film or file of a message takes. AstraChat keeps it (base64url of its JSON)
+// as the attachment's id and gives it back to "download"; it holds the keys of that file only.
+type mediaRef struct {
+	Media    string `json:"m,omitempty"`
+	Key      []byte `json:"k,omitempty"`
+	Thumb    string `json:"t,omitempty"`
+	ThumbKey []byte `json:"tk,omitempty"`
+	Message  string `json:"id,omitempty"`
+	Part     string `json:"a,omitempty"`
+	Mime     string `json:"mt,omitempty"`
+}
+
+const maxRef = 4096
+
+// mediaJSON: "ref", "name", "mime", "size", "width", "height" of a file of a message; nil when there is nothing
+// to fetch it with (e.g. a kind Google Messages shows only on the phone).
+func mediaJSON(messageID, partID string, mc *gmproto.MediaContent) map[string]any {
+	mime := mimeOf(mc)
+	ref := mediaRef{
+		Media: mc.GetMediaID(), Key: mc.GetDecryptionKey(),
+		Thumb: mc.GetThumbnailMediaID(), ThumbKey: mc.GetThumbnailDecryptionKey(),
+		Message: messageID, Part: partID, Mime: mime,
+	}
+	if ref.Media == "" && ref.Thumb == "" && ref.Part == "" {
+		return nil
+	}
+	raw, err := json.Marshal(ref)
+	if err != nil {
+		return nil
+	}
+	encoded := base64.RawURLEncoding.EncodeToString(raw)
+	if len(encoded) > maxRef {
+		return nil
+	}
+	name := mc.GetMediaName()
+	if name == "" || !strings.ContainsRune(name, '.') {
+		name = defaultName(mime, name)
+	}
+	return map[string]any{
+		"ref":    encoded,
+		"name":   name,
+		"mime":   mime,
+		"size":   mc.GetSize(),
+		"width":  mc.GetDimensions().GetWidth(),
+		"height": mc.GetDimensions().GetHeight(),
+	}
+}
+
+func mimeOf(mc *gmproto.MediaContent) string {
+	if m := mc.GetMimeType(); m != "" {
+		return m
+	}
+	if t, ok := libgm.FormatToMediaType[mc.GetFormat()]; ok && strings.ContainsRune(t.Format, '/') {
+		return t.Format
+	}
+	return "application/octet-stream"
+}
+
+var extensions = map[string]string{
+	"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp", "image/heic": ".heic",
+	"image/heif": ".heif", "image/bmp": ".bmp", "video/mp4": ".mp4", "video/3gpp": ".3gp", "video/webm": ".webm",
+	"video/quicktime": ".mov", "audio/mp4": ".m4a", "audio/aac": ".aac", "audio/amr": ".amr", "audio/mpeg": ".mp3",
+	"audio/ogg": ".ogg", "text/vcard": ".vcf", "text/x-vcard": ".vcf", "application/pdf": ".pdf",
+}
+
+// defaultName: a file name for a file Google gives without one, e.g. "zdjecie.jpg".
+func defaultName(mime, name string) string {
+	if name == "" {
+		switch strings.SplitN(mime, "/", 2)[0] {
+		case "image":
+			name = "zdjecie"
+		case "video":
+			name = "film"
+		case "audio":
+			name = "nagranie"
+		default:
+			name = "plik"
+		}
+	}
+	return name + extensions[mime]
 }
 
 func statusName(st gmproto.MessageStatusType) string {
@@ -594,19 +719,57 @@ func (h *helper) send(req request) {
 		h.fail(req.ID, "BAD_REQUEST")
 		return
 	}
-	h.lock.Lock()
-	info, known := h.convs[req.Conversation]
-	h.lock.Unlock()
-	if !known {
-		gc, err := c.GetConversation(h.ctx, req.Conversation)
-		if err != nil {
-			h.fail(req.ID, "NO_CONVERSATION")
-			return
-		}
-		h.chatJSON(gc)
-		h.lock.Lock()
-		info = h.convs[req.Conversation]
-		h.lock.Unlock()
+	h.deliver(c, req, []*gmproto.MessageInfo{{
+		Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: req.Text}},
+	}})
+}
+
+// sendMedia: one file, put in Google's storage encrypted (as messages.google.com does), with its caption.
+func (h *helper) sendMedia(req request) {
+	c := h.current()
+	if c == nil {
+		h.fail(req.ID, "NOT_STARTED")
+		return
+	}
+	if req.Conversation == "" || req.Data == "" || len(req.Data) > maxMedia/3*4+4 {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	data, err := base64.StdEncoding.DecodeString(req.Data)
+	if err != nil || len(data) == 0 || len(data) > maxMedia {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	mime := req.Mime
+	if mime == "" || mime == "application/octet-stream" {
+		mime = strings.SplitN(http.DetectContentType(data), ";", 2)[0]
+	}
+	name := req.Name
+	if name == "" {
+		name = defaultName(mime, "")
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, mediaTimeout)
+	defer cancel()
+	mc, err := c.UploadMedia(ctx, data, name, mime)
+	if err != nil {
+		h.fail(req.ID, "UPLOAD_FAILED")
+		return
+	}
+	parts := []*gmproto.MessageInfo{{Data: &gmproto.MessageInfo_MediaContent{MediaContent: mc}}}
+	if strings.TrimSpace(req.Text) != "" {
+		parts = append(parts, &gmproto.MessageInfo{
+			Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: req.Text}},
+		})
+	}
+	h.deliver(c, req, parts)
+}
+
+// deliver: hands a message (text, a file or both) to the phone, which sends it as RCS, SMS or MMS.
+func (h *helper) deliver(c *libgm.Client, req request, parts []*gmproto.MessageInfo) {
+	info, ok := h.conversation(c, req.Conversation)
+	if !ok {
+		h.fail(req.ID, "NO_CONVERSATION")
+		return
 	}
 	h.lock.Lock()
 	sim := h.sims[info.outgoingID]
@@ -622,9 +785,7 @@ func (h *helper) send(req request) {
 			ConversationID: req.Conversation,
 			ParticipantID:  info.outgoingID,
 			TmpID2:         tmp,
-			MessageInfo: []*gmproto.MessageInfo{{
-				Data: &gmproto.MessageInfo_MessageContent{MessageContent: &gmproto.MessageContent{Content: req.Text}},
-			}},
+			MessageInfo:    parts,
 		},
 		SIMPayload: sim.GetSIMData().GetSIMPayload(),
 		TmpID:      tmp,
@@ -643,6 +804,98 @@ func (h *helper) send(req request) {
 		return
 	}
 	h.reply(req.ID, map[string]any{"tmpId": tmp})
+}
+
+// conversation: what sending into a conversation needs, asked of the phone when no "chat" told it yet.
+func (h *helper) conversation(c *libgm.Client, id string) (conv, bool) {
+	h.lock.Lock()
+	info, known := h.convs[id]
+	h.lock.Unlock()
+	if known {
+		return info, true
+	}
+	gc, err := c.GetConversation(h.ctx, id)
+	if err != nil {
+		return conv{}, false
+	}
+	h.chatJSON(gc)
+	h.lock.Lock()
+	info, known = h.convs[id]
+	h.lock.Unlock()
+	return info, known
+}
+
+// download: the full picture, film or file of a message. A photo the phone has not sent to Google yet is asked
+// for (the phone sends it then); when it still is not there, the small preview Google already has.
+func (h *helper) download(req request) {
+	c := h.current()
+	if c == nil {
+		h.fail(req.ID, "NOT_STARTED")
+		return
+	}
+	var ref mediaRef
+	raw, err := base64.RawURLEncoding.DecodeString(req.Ref)
+	if len(req.Ref) > maxRef || err != nil || json.Unmarshal(raw, &ref) != nil {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, mediaTimeout)
+	defer cancel()
+	id, key, mime := ref.Media, ref.Key, ref.Mime
+	if id == "" && ref.Message != "" && ref.Part != "" {
+		if msg, err := c.GetFullSizeImage(ctx, ref.Message, ref.Part); err == nil && msg.GetMessageID() == ref.Message {
+			for _, part := range msg.GetMessageInfo() {
+				if mc := part.GetMediaContent(); mc != nil && part.GetActionMessageID() == ref.Part && mc.GetMediaID() != "" {
+					id, key, mime = mc.GetMediaID(), mc.GetDecryptionKey(), mimeOf(mc)
+				}
+			}
+		}
+	}
+	if id == "" {
+		id, key = ref.Thumb, ref.ThumbKey
+	}
+	if id == "" || len(key) == 0 {
+		h.fail(req.ID, "NOT_AVAILABLE")
+		return
+	}
+	stream, _, err := c.DownloadMedia(ctx, id, key)
+	if err != nil {
+		h.fail(req.ID, "DOWNLOAD_FAILED")
+		return
+	}
+	defer stream.Close()
+	data, err := io.ReadAll(io.LimitReader(stream, maxMedia+1))
+	if err != nil || len(data) == 0 {
+		h.fail(req.ID, "DOWNLOAD_FAILED")
+		return
+	}
+	if len(data) > maxMedia {
+		h.fail(req.ID, "TOO_LARGE")
+		return
+	}
+	h.reply(req.ID, map[string]any{"data": base64.StdEncoding.EncodeToString(data), "mime": mime})
+}
+
+// typing: the owner writes (or stopped) in a conversation. Only RCS shows it; SMS has no such thing.
+func (h *helper) typing(req request) {
+	c := h.current()
+	if c == nil {
+		h.fail(req.ID, "NOT_STARTED")
+		return
+	}
+	h.lock.Lock()
+	info, known := h.convs[req.Conversation]
+	sim := h.sims[info.outgoingID]
+	h.lock.Unlock()
+	if !known || !info.rcs {
+		h.reply(req.ID, nil)
+		return
+	}
+	if err := c.SetTyping(h.ctx, req.Conversation, req.Typing, sim.GetSIMData().GetSIMPayload()); err != nil {
+		h.fail(req.ID, "TYPING_FAILED")
+		return
+	}
+	h.reply(req.ID, nil)
 }
 
 func (h *helper) history(req request) {
