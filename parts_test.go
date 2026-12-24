@@ -61,3 +61,66 @@ func TestKeptFilesExpireAndOnlyAFewAreKept(t *testing.T) {
 		t.Fatal("kept past its time")
 	}
 }
+
+const name = "0123456789abcdef0123456789abcdef"
+
+func TestAFileToSendComesInPartsAndIsTakenOnce(t *testing.T) {
+	u := &uploads{files: map[string]*upload{}, now: time.Now}
+	data := bytes.Repeat([]byte{9}, downloadPart*2+5)
+	for offset := 0; offset < len(data); offset += downloadPart {
+		end := min(offset+downloadPart, len(data))
+		if !u.add(name, int64(len(data)), int64(offset), data[offset:end]) {
+			t.Fatalf("part at %d refused", offset)
+		}
+	}
+	if got := u.take(name); !bytes.Equal(got, data) {
+		t.Fatal("parts do not make the file")
+	}
+	if u.take(name) != nil {
+		t.Fatal("taken twice")
+	}
+	u.add(name, 10, 0, []byte("abc"))
+	if u.take(name) != nil {
+		t.Fatal("taken before it was whole")
+	}
+}
+
+func TestPartsOutOfOrderOrTooLargeAreRefused(t *testing.T) {
+	u := &uploads{files: map[string]*upload{}, now: time.Now}
+	if u.add("not-a-name", 10, 0, []byte("abc")) || u.add(name, maxMedia+1, 0, []byte("abc")) {
+		t.Fatal("bad name or size accepted")
+	}
+	if u.add(name, 10, 3, []byte("abc")) {
+		t.Fatal("a part without the ones before accepted")
+	}
+	if !u.add(name, 4, 0, []byte("abc")) || u.add(name, 4, 3, []byte("de")) {
+		t.Fatal("a part past the said size accepted")
+	}
+	if u.take(name) != nil {
+		t.Fatal("a refused file kept")
+	}
+}
+
+func TestMediaDataTakesDataOrAnUpload(t *testing.T) {
+	sending = &uploads{files: map[string]*upload{}, now: time.Now}
+	if got := mediaData("YWJj", ""); string(got) != "abc" {
+		t.Fatalf("data: %q", got)
+	}
+	sending.add(name, 3, 0, []byte("xyz"))
+	if got := mediaData("", name); string(got) != "xyz" {
+		t.Fatalf("upload: %q", got)
+	}
+	if mediaData("", name) != nil || mediaData("", "") != nil || mediaData("!!", "") != nil {
+		t.Fatal("nothing to send gave a file")
+	}
+}
+
+func TestUploadsExpire(t *testing.T) {
+	now := time.Unix(1000, 0)
+	u := &uploads{files: map[string]*upload{}, now: func() time.Time { return now }}
+	u.add(name, 3, 0, []byte("abc"))
+	now = now.Add(uploadFor + time.Second)
+	if u.take(name) != nil {
+		t.Fatal("kept past its time")
+	}
+}

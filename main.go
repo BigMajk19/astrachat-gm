@@ -72,13 +72,11 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/util"
 )
 
-// maxMedia: the largest file sent (AstraChat's own limit for one file); received ones go up to maxDownload.
-const maxMedia = 25 << 20
+// maxLine: one request; a part of a file to send comes as base64 (a third larger), everything else is far below this.
+const maxLine = downloadPart/3*4 + 2<<20
 
-// maxLine: one request; a file to send comes as base64 (a third larger), everything else is far below this.
-const maxLine = maxMedia/3*4 + 1<<20
-
-// mediaTimeout: a file up or down on a slow network; AstraChat waits five minutes for the answer.
+// mediaTimeout: a file of up to maxMedia sent on a slow network (a received one gets twice as long); AstraChat waits ten
+// minutes for the answer.
 const mediaTimeout = 4 * time.Minute
 
 type request struct {
@@ -100,7 +98,9 @@ type request struct {
 	Mime         string            `json:"mime,omitempty"`
 	Data         string            `json:"data,omitempty"`
 	Ref          string            `json:"ref,omitempty"`
-	Offset       int64             `json:"offset,omitempty"` // "download": the part of a large file from here
+	Offset       int64             `json:"offset,omitempty"` // "download", "upload": the part of a large file from here
+	Upload       string            `json:"upload,omitempty"` // "upload", "sendMedia": the file to send, sent in parts before
+	Size         int64             `json:"size,omitempty"`   // "upload": the whole file's size
 	Typing       bool              `json:"typing,omitempty"`
 }
 
@@ -228,6 +228,8 @@ func (h *helper) handle(req request) {
 		h.sendMedia(req)
 	case "download":
 		h.download(req)
+	case "upload":
+		h.upload(req)
 	case "typing":
 		h.typing(req)
 	case "markRead":
@@ -646,7 +648,7 @@ func mediaJSON(messageID, partID string, mc *gmproto.MediaContent) map[string]an
 	if name == "" || !strings.ContainsRune(name, '.') {
 		name = defaultName(mime, name)
 	}
-	return map[string]any{
+	out := map[string]any{
 		"ref":    encoded,
 		"name":   name,
 		"mime":   mime,
@@ -654,6 +656,26 @@ func mediaJSON(messageID, partID string, mc *gmproto.MediaContent) map[string]an
 		"width":  mc.GetDimensions().GetWidth(),
 		"height": mc.GetDimensions().GetHeight(),
 	}
+	if poster := posterRef(mime, ref); poster != "" {
+		out["poster"] = poster
+	}
+	return out
+}
+
+// posterRef: the ref of a film's picture before it plays (the thumbnail Google Messages keeps beside it), fetched by
+// "download" like any file; empty for anything else or a film without one.
+func posterRef(mime string, film mediaRef) string {
+	if !strings.HasPrefix(strings.ToLower(mime), "video/") || film.Thumb == "" || len(film.ThumbKey) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(mediaRef{Thumb: film.Thumb, ThumbKey: film.ThumbKey, Mime: "image/jpeg"})
+	if err != nil {
+		return ""
+	}
+	if encoded := base64.RawURLEncoding.EncodeToString(raw); len(encoded) <= maxRef {
+		return encoded
+	}
+	return ""
 }
 
 func mimeOf(mc *gmproto.MediaContent) string {
@@ -732,12 +754,8 @@ func (h *helper) sendMedia(req request) {
 		h.fail(req.ID, "NOT_STARTED")
 		return
 	}
-	if req.Conversation == "" || req.Data == "" || len(req.Data) > maxMedia/3*4+4 {
-		h.fail(req.ID, "BAD_REQUEST")
-		return
-	}
-	data, err := base64.StdEncoding.DecodeString(req.Data)
-	if err != nil || len(data) == 0 || len(data) > maxMedia {
+	data := mediaData(req.Data, req.Upload)
+	if req.Conversation == "" || data == nil {
 		h.fail(req.ID, "BAD_REQUEST")
 		return
 	}
@@ -749,7 +767,7 @@ func (h *helper) sendMedia(req request) {
 	if name == "" {
 		name = defaultName(mime, "")
 	}
-	ctx, cancel := context.WithTimeout(h.ctx, mediaTimeout)
+	ctx, cancel := context.WithTimeout(h.ctx, 2*mediaTimeout)
 	defer cancel()
 	mc, err := c.UploadMedia(ctx, data, name, mime)
 	if err != nil {
@@ -961,4 +979,14 @@ func (h *helper) chats(req request) {
 		list = append(list, h.chatJSON(gc))
 	}
 	h.reply(req.ID, map[string]any{"chats": list})
+}
+
+// upload: one part of a file to send (see parts.go).
+func (h *helper) upload(req request) {
+	part, err := base64.StdEncoding.DecodeString(req.Data)
+	if err != nil || !sending.add(req.Upload, req.Size, req.Offset, part) {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	h.reply(req.ID, nil)
 }
