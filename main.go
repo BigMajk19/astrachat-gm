@@ -72,7 +72,7 @@ import (
 	"go.mau.fi/mautrix-gmessages/pkg/libgm/util"
 )
 
-// maxMedia: the largest file sent or fetched (AstraChat's own limit for one file).
+// maxMedia: the largest file sent (AstraChat's own limit for one file); received ones go up to maxDownload.
 const maxMedia = 25 << 20
 
 // maxLine: one request; a file to send comes as base64 (a third larger), everything else is far below this.
@@ -100,6 +100,7 @@ type request struct {
 	Mime         string            `json:"mime,omitempty"`
 	Data         string            `json:"data,omitempty"`
 	Ref          string            `json:"ref,omitempty"`
+	Offset       int64             `json:"offset,omitempty"` // "download": the part of a large file from here
 	Typing       bool              `json:"typing,omitempty"`
 }
 
@@ -839,7 +840,11 @@ func (h *helper) download(req request) {
 		h.fail(req.ID, "BAD_REQUEST")
 		return
 	}
-	ctx, cancel := context.WithTimeout(h.ctx, mediaTimeout)
+	if data := received.kept(req.Ref); data != nil {
+		h.replyPart(req, data, ref.Mime)
+		return
+	}
+	ctx, cancel := context.WithTimeout(h.ctx, 2*mediaTimeout)
 	defer cancel()
 	id, key, mime := ref.Media, ref.Key, ref.Mime
 	if id == "" && ref.Message != "" && ref.Part != "" {
@@ -864,16 +869,27 @@ func (h *helper) download(req request) {
 		return
 	}
 	defer stream.Close()
-	data, err := io.ReadAll(io.LimitReader(stream, maxMedia+1))
+	data, err := io.ReadAll(io.LimitReader(stream, maxDownload+1))
 	if err != nil || len(data) == 0 {
 		h.fail(req.ID, "DOWNLOAD_FAILED")
 		return
 	}
-	if len(data) > maxMedia {
+	if len(data) > maxDownload {
 		h.fail(req.ID, "TOO_LARGE")
 		return
 	}
-	h.reply(req.ID, map[string]any{"data": base64.StdEncoding.EncodeToString(data), "mime": mime})
+	h.replyPart(req, data, mime)
+}
+
+// replyPart answers a "download" with the part of data from the offset asked for (see parts.go).
+func (h *helper) replyPart(req request, data []byte, mime string) {
+	answer, ok := received.answer(req.Ref, data, req.Offset)
+	if !ok {
+		h.fail(req.ID, "BAD_REQUEST")
+		return
+	}
+	answer["mime"] = mime
+	h.reply(req.ID, answer)
 }
 
 // typing: the owner writes (or stopped) in a conversation. Only RCS shows it; SMS has no such thing.
