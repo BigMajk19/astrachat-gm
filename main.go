@@ -26,6 +26,8 @@
 //	  sends it on as RCS or MMS; "text" is its caption, in the same message)
 //	{"id":"11","cmd":"download","ref":"<a message's media ref>"}   -> {"data":"<base64>","mime":"..."}  (the full
 //	  picture or film; when the phone has not sent it to Google yet it is asked for, the small preview otherwise)
+//	  A large file comes in parts of 4 MiB: "offset" asks for the next one, the answers carry the whole "size". With
+//	  "stream":true and the message's "size" a part is answered while the rest is still being fetched.
 //	{"id":"12","cmd":"typing","conversation":"...","typing":true}   (the owner writes in this conversation, RCS only)
 //	{"id":"4","cmd":"markRead","conversation":"...","message":"<newest message id>"}
 //	{"id":"5","cmd":"history","conversation":"...","count":50}   -> {"messages":[...]}  (newest first)
@@ -99,8 +101,9 @@ type request struct {
 	Data         string            `json:"data,omitempty"`
 	Ref          string            `json:"ref,omitempty"`
 	Offset       int64             `json:"offset,omitempty"` // "download", "upload": the part of a large file from here
+	Stream       bool              `json:"stream,omitempty"` // "download": answer the part as soon as it is here (see stream.go)
 	Upload       string            `json:"upload,omitempty"` // "upload", "sendMedia": the file to send, sent in parts before
-	Size         int64             `json:"size,omitempty"`   // "upload": the whole file's size
+	Size         int64             `json:"size,omitempty"`   // "upload", "download" with "stream": the whole file's size
 	Typing       bool              `json:"typing,omitempty"`
 }
 
@@ -865,6 +868,30 @@ func (h *helper) download(req request) {
 	ctx, cancel := context.WithTimeout(h.ctx, 2*mediaTimeout)
 	defer cancel()
 	id, key, mime := ref.Media, ref.Key, ref.Mime
+	if req.Stream {
+		if id == "" || len(key) == 0 {
+			h.fail(req.ID, "NOT_AVAILABLE") // still to be asked for from the phone: the ordinary way
+			return
+		}
+		answer, code := streaming.answer(ctx, req.Ref, req.Size, req.Offset, func(ctx context.Context, g *growing) string {
+			stream, _, err := c.DownloadMedia(ctx, id, key)
+			if err != nil {
+				return "DOWNLOAD_FAILED"
+			}
+			defer stream.Close()
+			if _, err := io.Copy(g, stream); err != nil { // each chunk is checked as it is decrypted
+				return "DOWNLOAD_FAILED"
+			}
+			return ""
+		})
+		if code != "" {
+			h.fail(req.ID, code)
+			return
+		}
+		answer["mime"] = mime
+		h.reply(req.ID, answer)
+		return
+	}
 	if id == "" && ref.Message != "" && ref.Part != "" {
 		if msg, err := c.GetFullSizeImage(ctx, ref.Message, ref.Part); err == nil && msg.GetMessageID() == ref.Message {
 			for _, part := range msg.GetMessageInfo() {
